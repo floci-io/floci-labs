@@ -36,3 +36,18 @@ Open a [Discussion](https://github.com/floci-io/floci/discussions) or ping the S
 ## Licensing
 
 By submitting a PR, you agree your lab is shared under the MIT License, same as Floci itself.
+
+## Checking the existing labs
+
+From the repository root:
+
+```bash
+python3 -m unittest discover -s tests -v
+cd labs/example-s3-photo-gallery
+npm ci
+npm test
+```
+
+These regression checks need no running Floci instance. Follow each lab's README
+for its end-to-end demo. CI also boots Floci and exercises the EKS API lifecycle
+in mock mode; the real k3s workload bonus requires Docker and kubectl locally.

@@ -6,7 +6,7 @@ import {
   CreateBucketCommand,
   PutObjectCommand,
   GetObjectCommand,
-  ListObjectsV2Command,
+  paginateListObjectsV2,
 } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 
@@ -14,7 +14,7 @@ const BUCKET = "photo-gallery";
 const IMAGE_EXTS = new Set([".jpg", ".jpeg", ".png", ".gif", ".webp"]);
 
 const s3 = new S3Client({
-  endpoint: "http://localhost:4566",
+  endpoint: process.env.AWS_ENDPOINT_URL ?? "http://localhost:4566",
   region: "us-east-1",
   credentials: { accessKeyId: "test", secretAccessKey: "test" },
   forcePathStyle: true,
@@ -50,9 +50,15 @@ async function uploadFolder(dir) {
   return entries;
 }
 
+const escapeHtml = (value) => String(value).replace(/[&<>"']/g, (char) =>
+  ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[char]));
+
 async function buildGallery() {
-  const list = await s3.send(new ListObjectsV2Command({ Bucket: BUCKET }));
-  const items = list.Contents ?? [];
+  const items = [];
+  for await (const page of paginateListObjectsV2({ client: s3 }, { Bucket: BUCKET })) {
+    items.push(...(page.Contents ?? []).filter((o) =>
+      o.Key && IMAGE_EXTS.has(extname(o.Key).toLowerCase())));
+  }
   const urls = await Promise.all(
     items.map((o) =>
       getSignedUrl(s3, new GetObjectCommand({ Bucket: BUCKET, Key: o.Key }), { expiresIn: 3600 })
@@ -69,7 +75,7 @@ async function buildGallery() {
 <h1>Photo Gallery</h1>
 <p>${items.length} image(s), served from local S3 via presigned URLs.</p>
 <div class="grid">
-${urls.map((u, i) => `  <a href="${u}"><img src="${u}" alt="${basename(items[i].Key)}"></a>`).join("\n")}
+${urls.map((u, i) => `  <a href="${escapeHtml(u)}"><img src="${escapeHtml(u)}" alt="${escapeHtml(basename(items[i].Key))}"></a>`).join("\n")}
 </div>`;
   writeFileSync("gallery.html", html);
   console.log(`\nWrote gallery.html with ${items.length} image(s). Open it in your browser.`);

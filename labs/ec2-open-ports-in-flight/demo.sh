@@ -3,10 +3,15 @@
 # Requires: aws CLI v2, docker, and Floci running on :4566 with the Docker socket mounted.
 set -euo pipefail
 
+export AWS_PAGER=""
 export AWS_ENDPOINT_URL=${AWS_ENDPOINT_URL:-http://localhost:4566}
 export AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID:-test}
 export AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY:-test}
 export AWS_DEFAULT_REGION=${AWS_DEFAULT_REGION:-us-east-1}
+
+forward_names() {
+  docker ps --filter "name=^/?floci(-aws)?-ec2-fwd-${IID}${1:+-$1}$" --format '{{.Names}}'
+}
 
 step() { printf '\n\033[1;35m== %s\033[0m\n' "$*"; }
 
@@ -16,7 +21,7 @@ step() { printf '\n\033[1;35m== %s\033[0m\n' "$*"; }
 wait_for_fwd() {  # $1=port  $2=up|gone  $3=timeout secs
   local i n
   for i in $(seq 1 "${3:-90}"); do
-    n=$(docker ps --filter "name=floci-ec2-fwd-$IID-$1" --format '{{.Names}}')
+    n=$(forward_names "$1")
     [ "$2" = up   ] && [ -n "$n" ] && return 0
     [ "$2" = gone ] && [ -z "$n" ] && return 0
     sleep 1
@@ -24,8 +29,27 @@ wait_for_fwd() {  # $1=port  $2=up|gone  $3=timeout secs
   echo "timed out waiting for the forward on $1 to be $2"; return 1
 }
 
+# Always clean up the resources created by this invocation, including on failure.
+SG=""
+IID=""
+cleanup() {
+  local result=$?
+  trap - EXIT
+  if [ -n "$IID" ]; then
+    aws ec2 terminate-instances --instance-ids "$IID" >/dev/null &&
+      aws ec2 wait instance-terminated --instance-ids "$IID" || result=1
+  fi
+  if [ -n "$SG" ]; then
+    aws ec2 delete-security-group --group-id "$SG" || result=1
+  fi
+  exit "$result"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 step "Health check"
-curl -sf "$AWS_ENDPOINT_URL/_floci/health" >/dev/null || {
+curl -fsS --max-time 5 "$AWS_ENDPOINT_URL/_floci/health" >/dev/null || {
   echo "Floci is not reachable on $AWS_ENDPOINT_URL, see README.md"; exit 1; }
 echo "ok"
 
@@ -47,23 +71,38 @@ httpd -p 8080 -h /www' \
   --query 'Instances[0].InstanceId' --output text)
 echo "launched $IID"
 aws ec2 wait instance-running --instance-ids "$IID"
-sleep 3   # let UserData start httpd
 
 step "3. Nothing is reachable yet: no forward sidecars exist"
-docker ps --filter "name=floci-ec2-fwd-$IID" --format '{{.Names}}  {{.Ports}}' | grep . \
-  && { echo "unexpected sidecar found"; exit 1; } || echo "(none, as expected)"
+FORWARDS=$(docker ps --filter "name=^/?floci(-aws)?-ec2-fwd-${IID}-" --format '{{.Names}}')
+if [ -n "$FORWARDS" ]; then
+  echo "unexpected sidecar found: $FORWARDS"; exit 1
+fi
+echo "(none, as expected)"
 
 step "4. Open port 8080 on the RUNNING instance"
 aws ec2 authorize-security-group-ingress --group-id "$SG" \
   --protocol tcp --port 8080 --cidr 0.0.0.0/0
 wait_for_fwd 8080 up   # reconcile runs off the API thread
-docker ps --filter "name=floci-ec2-fwd-$IID-8080" --format '{{.Names}}  {{.Ports}}'
+docker ps --filter "name=^/?floci(-aws)?-ec2-fwd-$IID-8080$" --format '{{.Names}}  {{.Ports}}'
 
 step "5. Reach the app through the forwarded host port"
-HOST_PORT=$(docker ps --filter "name=floci-ec2-fwd-$IID-8080" --format '{{.Ports}}' \
-  | sed -n 's/.*:\([0-9]*\)->8080.*/\1/p' | head -1)
+FORWARD=$(forward_names 8080)
+HOST_PORT=$(docker port "$FORWARD" 8080/tcp | sed -n '1s/.*://p')
+[ -n "$HOST_PORT" ] || { echo "forward has no published host port"; exit 1; }
 echo "host port: $HOST_PORT"
-curl -s "http://localhost:$HOST_PORT/"
+# A running instance/sidecar does not imply UserData has finished installing httpd.
+RESPONSE=""
+for i in $(seq 1 90); do
+  if RESPONSE=$(curl -fsS --max-time 2 "http://localhost:$HOST_PORT/" 2>/dev/null) &&
+     [ "$RESPONSE" = "hello from inside EC2 (well, a container)" ]; then
+    break
+  fi
+  sleep 1
+done
+[ "$RESPONSE" = "hello from inside EC2 (well, a container)" ] || {
+  echo "HTTP app did not become ready; check the instance UserData logs"; exit 1;
+}
+echo "$RESPONSE"
 
 step "6. Revoke the rule and the sidecar goes away"
 aws ec2 revoke-security-group-ingress --group-id "$SG" \
@@ -74,11 +113,9 @@ step "7. Guardrail: an allow-all rule does NOT spawn 65k sidecars"
 aws ec2 authorize-security-group-ingress --group-id "$SG" \
   --protocol tcp --port 0-65535 --cidr 0.0.0.0/0
 sleep 2
-COUNT=$(docker ps --filter "name=floci-ec2-fwd-$IID" --format '{{.Names}}' | wc -l | tr -d ' ')
+COUNT=$(docker ps --filter "name=^/?floci(-aws)?-ec2-fwd-${IID}-" --format '{{.Names}}' | wc -l | tr -d ' ')
 echo "forward sidecars after allow-all rule: $COUNT (wide spans are skipped)"
 
-step "Cleanup"
-aws ec2 terminate-instances --instance-ids "$IID" >/dev/null
-aws ec2 wait instance-terminated --instance-ids "$IID"
-aws ec2 delete-security-group --group-id "$SG"
-echo "done"
+[ "$COUNT" = 0 ] || { echo "unexpected forwards for allow-all rule"; exit 1; }
+
+step "Cleanup (on exit)"

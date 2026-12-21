@@ -13,7 +13,7 @@
 
 - Language / runtime: Bash + AWS CLI v2 (`kubectl` only for the optional bonus)
 - AWS services used: EKS
-- Anything else worth knowing: see "What Floci's EKS supports" below — the supported surface is the control-plane API; the kubectl path is an undocumented real-mode extra
+- Anything else worth knowing: see "What Floci's EKS supports" below — the supported surface is the control-plane API; the kubectl bonus needs Docker CLI access and a real-mode cluster
 
 ## Run it
 
@@ -22,7 +22,7 @@ Assumes Floci is running on `localhost:4566`. If not:
 ```bash
 docker run -d --name floci -p 4566:4566 \
   -v /var/run/docker.sock:/var/run/docker.sock \
-  floci/floci:latest
+  -u root floci/floci:latest
 ```
 
 (or just `floci start` if you have the CLI). Then:
@@ -34,20 +34,12 @@ chmod +x run.sh deploy-workload.sh teardown.sh
 ./teardown.sh
 ```
 
-## What Floci's EKS supports
+## Operations covered
 
-Per the [Floci EKS docs](https://github.com/floci-io/floci/blob/main/docs/services/eks.md), the supported operations are:
-
-| Supported | Not supported (yet) |
-|-----------|---------------------|
-| `CreateCluster` | Node groups (`CreateNodegroup`, …) |
-| `DescribeCluster` | Fargate profiles |
-| `ListClusters` | `UpdateClusterConfig` / `UpdateClusterVersion` |
-| `DeleteCluster` | Add-ons |
-| `TagResource` / `UntagResource` | Identity provider configs |
-| `ListTagsForResource` | Access entries & policies, encryption config |
-
-`run.sh` sticks to the left column, so it runs against vanilla Floci every time.
+This lab exercises `CreateCluster`, `DescribeCluster`, `ListClusters`, `TagResource`,
+`ListTagsForResource` and `DeleteCluster`. Floci supports additional EKS operations;
+see the [current EKS documentation](https://github.com/floci-io/floci/blob/main/docs/services/eks.md)
+for their scope and limitations.
 
 ## How it works
 
@@ -78,53 +70,32 @@ Drop `AWS_ENDPOINT_URL` and the same script targets your real account.
 
 ### The bonus: kubectl against the k3s node
 
-In real mode (`FLOCI_SERVICES_EKS_MOCK=false`, the default) Floci really does run a
-`rancher/k3s` container per cluster — so you *can* drive it with kubectl. But the obvious
-command, `aws eks update-kubeconfig`, **does not work against Floci**, and it's worth
-understanding why (it's a genuine Phase-1 gap, confirmed in Floci's source):
+In real mode (`FLOCI_SERVICES_EKS_MOCK=false`, the default), Floci runs a
+`rancher/k3s` container per cluster. The bonus needs the Docker CLI, `kubectl`, a
+local Docker daemon, and outbound access to pull k3s, nginx and the curl image.
+Run Floci as root with the Docker socket mounted, as shown above, or use
+`docker compose up -d` from this folder.
 
-1. `describe-cluster` returns `endpoint: https://floci-eks-<name>:6443` — a
-   **Docker-network DNS name**, because Floci itself runs in a container and reports its
-   container-internal endpoint. It doesn't resolve from your host, and the host port it
-   *did* publish for the API isn't advertised through the API.
-2. Floci extracts only the **CA** from k3s; it returns **no client credentials**, and k3s
-   can't validate the `aws eks get-token` bearer token that `update-kubeconfig` wires in.
-   So even if you reach the endpoint, every call is **401 Unauthorized**.
-
-`deploy-workload.sh` therefore goes to the source of truth instead — it uses the Docker
-CLI to pull k3s's own admin kubeconfig (which has the admin client cert/key) out of the
-container and repoints it at the host port Floci published for the API server (range
-**6500–6599**):
+`deploy-workload.sh` reads the k3s admin kubeconfig using `docker exec` and replaces
+its API server port with the host port returned by `docker port`. This gives the
+host a direct connection to the local cluster with its admin client certificate.
+It writes a private `kubeconfig-<cluster>` file alongside the script and explicitly
+uses the `default` namespace. An existing `KUBECONFIG` environment variable is
+ignored so the bonus and teardown consistently target the lab's cluster.
 
 ```bash
-HOSTPORT=$(docker port floci-eks-hello-cluster 6443 | sed -E 's/.*:([0-9]+)$/\1/')
-docker exec floci-eks-hello-cluster cat /etc/rancher/k3s/k3s.yaml > kubeconfig
-sed -i -E "s#https://127.0.0.1:6443#https://127.0.0.1:${HOSTPORT}#" kubeconfig
-KUBECONFIG=./kubeconfig kubectl get nodes
+./deploy-workload.sh
+export KUBECONFIG="$PWD/kubeconfig-hello-cluster"
+kubectl --namespace=default get pods
+./teardown.sh
 ```
 
-k3s is started with `--tls-san=localhost`, so TLS to `127.0.0.1` validates cleanly. This
-needs the **Docker CLI** (to reach the k3s container), which is why it's a separate bonus
-script — the control-plane lab above needs none of it.
+Teardown uses only that lab kubeconfig for workload deletion, deletes the cluster
+through Floci, waits for deletion and removes the kubeconfig. AWS API errors are
+reported; a failed deletion leaves the kubeconfig available for diagnosis.
 
-> Alternatively, run kubectl from a container attached to Floci's Docker network
-> (`FLOCI_SERVICES_EKS_DOCKER_NETWORK=<your_net>`), where `floci-eks-<name>:6443`
-> resolves — you still need the admin creds from `k3s.yaml`.
-
-## Running Floci differently
-
-Should you launch Floci another way to make the bonus connect more cleanly? Mostly no —
-the credential step is a Floci Phase-1 gap, not a deployment setting, so every option
-below still ends at "get the admin creds from `k3s.yaml`." For reference:
-
-| How you run Floci | `describe-cluster` endpoint | Effect on this lab |
-|---|---|---|
-| **Container** (`floci start`) — default | `https://floci-eks-<name>:6443` (Docker DNS) | `deploy-workload.sh` finds the host port via `docker port`. Works. |
-| **Native host process** (run the binary; still needs docker.sock for k3s) | `https://localhost:<hostPort>` ✅ | Saves the `docker port` lookup, but you still need `docker exec` for creds. |
-| **Container + `FLOCI_SERVICES_EKS_DOCKER_NETWORK=<net>`** + kubectl from a sibling container on that net | `floci-eks-<name>:6443` resolves by DNS | Use this when an **app container** (not just your shell) must reach the cluster. Still needs creds from `k3s.yaml`. |
-| **`FLOCI_SERVICES_EKS_MOCK=true`** | `https://localhost:6500` (no k3s) | API shape only — no cluster to deploy to. Good for CI of the control-plane lab. |
-
-Bottom line: the default `floci start` is fine; `deploy-workload.sh` handles the rest.
+For an API-only cluster without k3s, set `FLOCI_SERVICES_EKS_MOCK=true` on Floci.
+The control-plane lab works in this mode; the workload bonus needs real mode.
 
 ## Try changing...
 
@@ -132,7 +103,7 @@ Bottom line: the default `floci start` is fine; `deploy-workload.sh` handles the
   `list-tags-for-resource` report that groups clusters by `team`.
 - **Two clusters:** run `CLUSTER=staging ./run.sh` alongside the default and prove
   `aws eks list-clusters` shows both.
-- **Pin a version:** run `K8S_VERSION=1.30 ./run.sh` and confirm it via `describe-cluster`.
+- **Pin a version:** run `CLUSTER=version-demo K8S_VERSION=1.30 ./run.sh` and confirm it via `describe-cluster`.
 - **Go declarative:** express the cluster as Terraform (`aws_eks_cluster`) pointed at the
   Floci endpoint and `terraform apply` it instead of the CLI.
 - **Bonus, scaled:** once `deploy-workload.sh` reaches the cluster, bump `replicas` in

@@ -9,9 +9,16 @@ export AWS_SECRET_ACCESS_KEY="${AWS_SECRET_ACCESS_KEY:-test}"
 export AWS_DEFAULT_REGION="${AWS_DEFAULT_REGION:-us-east-1}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-# Best-effort: if the API server isn't reachable from here, deleting the whole
-# cluster below removes the workload anyway, so don't block on this.
-kubectl delete -f "$HERE/k8s/nginx.yaml" --ignore-not-found --request-timeout=10s 2>/dev/null || \
-  echo "(skipped kubectl delete — API not reachable; the cluster delete below covers it)"
-aws eks delete-cluster --name "$CLUSTER" >/dev/null 2>&1 && echo "deleted cluster $CLUSTER" || echo "no cluster $CLUSTER to delete"
-rm -f "$HERE/kubeconfig-$CLUSTER" 2>/dev/null && echo "removed kubeconfig-$CLUSTER" || true
+export AWS_PAGER=""
+KCFG="$HERE/kubeconfig-${CLUSTER}"
+
+# Only use the kubeconfig created by this lab, never the user's current context.
+if [ -f "$KCFG" ]; then
+  kubectl --kubeconfig="$KCFG" --namespace=default delete -f "$HERE/k8s/nginx.yaml" \
+    --ignore-not-found --request-timeout=10s || \
+    echo "(skipped workload delete; cluster deletion removes the workload)"
+fi
+aws eks delete-cluster --name "$CLUSTER" >/dev/null
+aws eks wait cluster-deleted --name "$CLUSTER"
+echo "deleted cluster $CLUSTER"
+rm -f "$KCFG"

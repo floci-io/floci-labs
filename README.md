@@ -54,6 +54,7 @@ docker run -d --name floci -p 4566:4566 \
 | Lab | What it does | Stack |
 |-----|--------------|-------|
 | [example-s3-photo-gallery](labs/example-s3-photo-gallery) | A tiny photo gallery backed by local S3 | Node.js, S3 |
+| [ec2-open-ports-in-flight](labs/ec2-open-ports-in-flight) | Open and close HTTP ports on a running local instance | Bash, AWS CLI, Docker |
 | [eks-hello-cluster](labs/eks-hello-cluster) | Full EKS control-plane lifecycle on Floci, plus a kubectl workload bonus | Bash, AWS CLI, EKS/k3s |
 
 > _Your lab here. Open a PR._

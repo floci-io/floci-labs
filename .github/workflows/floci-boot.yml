@@ -1,4 +1,4 @@
-name: Floci boots
+name: Lab checks
 
 on:
   push:
@@ -6,6 +6,25 @@ on:
   pull_request:
 
 jobs:
+  regression:
+    name: Lab regression checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Check shell syntax and failure paths
+        run: |
+          bash -n labs/ec2-open-ports-in-flight/demo.sh
+          for script in labs/eks-hello-cluster/*.sh; do bash -n "$script"; done
+          python3 -m unittest discover -s tests -v
+      - name: Check gallery pagination and HTML output
+        working-directory: labs/example-s3-photo-gallery
+        run: |
+          npm ci
+          npm test
+
   boot:
     name: Start Floci and verify it's ready
     runs-on: ubuntu-latest
@@ -13,6 +32,8 @@ jobs:
     services:
       floci:
         image: floci/floci:latest
+        env:
+          FLOCI_SERVICES_EKS_MOCK: "true"
         ports:
           - 4566:4566
         volumes:
@@ -24,6 +45,7 @@ jobs:
           --health-retries 12
 
     steps:
+      - uses: actions/checkout@v4
       - name: Wait for Floci
         run: |
           echo "Waiting for Floci on localhost:4566..."
@@ -47,3 +69,13 @@ jobs:
         run: |
           aws --endpoint-url http://localhost:4566 s3 ls
           echo "Floci responded to an S3 API call. Boot confirmed."
+
+      - name: Smoke test EKS lifecycle
+        env:
+          AWS_ACCESS_KEY_ID: test
+          AWS_SECRET_ACCESS_KEY: test
+          AWS_DEFAULT_REGION: us-east-1
+          CLUSTER: ci-hello-cluster
+        run: |
+          trap 'bash labs/eks-hello-cluster/teardown.sh' EXIT
+          bash labs/eks-hello-cluster/run.sh

@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # run.sh — drive the full EKS control-plane lifecycle on local Floci.
 #
-# This covers exactly what Floci's EKS service supports today (per
-# floci-io/floci docs/services/eks.md): create, wait, describe, tag, list, delete.
+# This demonstrates the basic EKS lifecycle: create, wait, describe, tag, list, delete.
 # No real AWS account, no 10-minute control-plane provisioning, no bill.
 #
 # Want to actually deploy a workload with kubectl? See deploy-workload.sh — it's a
@@ -16,7 +15,7 @@ export AWS_ENDPOINT_URL="$ENDPOINT"
 export AWS_ACCESS_KEY_ID="${AWS_ACCESS_KEY_ID:-test}"
 export AWS_SECRET_ACCESS_KEY="${AWS_SECRET_ACCESS_KEY:-test}"
 export AWS_DEFAULT_REGION="${AWS_DEFAULT_REGION:-us-east-1}"
-ARN="arn:aws:eks:${AWS_DEFAULT_REGION}:000000000000:cluster/${CLUSTER}"
+export AWS_PAGER=""
 
 say() { printf '\n\033[1;33m== %s\033[0m\n' "$*"; }
 ok()  { printf '\033[1;32m  ✓ %s\033[0m\n' "$*"; }
@@ -64,6 +63,8 @@ aws eks describe-cluster --name "$CLUSTER" \
   --output table
 ok "describe-cluster works"
 
+ARN="$(aws eks describe-cluster --name "$CLUSTER" --query 'cluster.arn' --output text)"
+
 say "Step 4: tag the cluster, then read the tags back"
 aws eks tag-resource --resource-arn "$ARN" --tags env=dev,team=platform,lab=eks-hello-cluster
 READBACK="$(aws eks list-tags-for-resource --resource-arn "$ARN" --query 'tags.env' --output text)"
@@ -71,8 +72,10 @@ READBACK="$(aws eks list-tags-for-resource --resource-arn "$ARN" --query 'tags.e
 ok "tag-resource + list-tags-for-resource round-trip"
 
 say "Step 5: it shows up in list-clusters"
-aws eks list-clusters --query 'clusters' --output text | tr '\t' '\n' | grep -qx "$CLUSTER" \
-  && ok "'$CLUSTER' present in list-clusters"
+if ! aws eks list-clusters --query 'clusters' --output text | tr '\t' '\n' | grep -Fx "$CLUSTER" >/dev/null; then
+  echo "  ✗ cluster missing from list-clusters"; exit 1
+fi
+ok "'$CLUSTER' present in list-clusters"
 
 printf '\n\033[1;32mEKS control-plane lab passed — full cluster lifecycle works on Floci.\033[0m\n'
 echo "Next: deploy a workload with ./deploy-workload.sh   (real-mode bonus, see README)"

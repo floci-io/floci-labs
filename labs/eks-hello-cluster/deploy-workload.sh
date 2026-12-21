@@ -1,24 +1,15 @@
 #!/usr/bin/env bash
 # deploy-workload.sh — BONUS, real-mode only. Needs the Docker CLI.
 #
-# Why not `aws eks update-kubeconfig`? Against Floci it produces a BROKEN kubeconfig:
-#   1. describe-cluster returns endpoint https://floci-eks-<name>:6443 — a Docker-network
-#      DNS name that doesn't resolve from the host (Floci runs in a container, so it
-#      reports the container-internal endpoint, not the published host port).
-#   2. Floci extracts only the CA from k3s; it hands back NO client credentials, and k3s
-#      can't validate the `aws eks get-token` bearer token update-kubeconfig configures.
-#      Result: every API call comes back 401 Unauthorized.
-#
-# So we go to the source of truth instead: pull k3s's own admin kubeconfig out of the
-# container (it has the admin client cert/key), and point it at the host port Floci
-# published for the k3s API server (range 6500-6599). k3s is started with
-# --tls-san=localhost, so TLS to 127.0.0.1/localhost validates.
+# Read the k3s admin kubeconfig directly for this local Docker demo.
+# The host port comes from Docker rather than a container-network endpoint.
 set -euo pipefail
 
 CLUSTER="${CLUSTER:-hello-cluster}"
-CONTAINER="floci-eks-${CLUSTER}"
-KCFG="${KUBECONFIG:-./kubeconfig-${CLUSTER}}"
+CONTAINER=""
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+KCFG="$HERE/kubeconfig-${CLUSTER}"
+export KUBECONFIG="$KCFG"
 
 say() { printf '\n\033[1;33m== %s\033[0m\n' "$*"; }
 ok()  { printf '\033[1;32m  ✓ %s\033[0m\n' "$*"; }
@@ -28,7 +19,13 @@ command -v docker  >/dev/null || die "docker CLI not found (this bonus needs it)
 command -v kubectl >/dev/null || die "kubectl not found"
 
 say "Locate the k3s container for cluster '$CLUSTER'"
-docker inspect "$CONTAINER" >/dev/null 2>&1 || die "container '$CONTAINER' not found — run ./run.sh first (and ensure Floci is in real mode, mock=false)"
+for candidate in "floci-aws-eks-${CLUSTER}" "floci-eks-${CLUSTER}"; do
+  if docker inspect "$candidate" >/dev/null 2>&1; then
+    CONTAINER="$candidate"
+    break
+  fi
+done
+[ -n "$CONTAINER" ] || die "k3s container for '$CLUSTER' not found — run ./run.sh first (and ensure Floci is in real mode, mock=false)"
 ok "found container $CONTAINER"
 
 say "Find the host port Floci published for the k3s API (6500-6599)"
@@ -39,30 +36,32 @@ ok "k3s API published on host port $HOSTPORT"
 
 say "Pull k3s's admin kubeconfig and point it at the host port"
 mkdir -p "$(dirname "$KCFG")"
-docker exec "$CONTAINER" cat /etc/rancher/k3s/k3s.yaml > "$KCFG"
-# k3s writes server: https://127.0.0.1:6443 — repoint at the published host port.
-sed -i -E "s#server: https://127.0.0.1:6443#server: https://127.0.0.1:${HOSTPORT}#" "$KCFG"
-export KUBECONFIG="$KCFG"
+umask 077
+TMP_KCFG="$(mktemp "${KCFG}.XXXXXX")"
+trap 'rm -f "$TMP_KCFG"' EXIT
+docker exec "$CONTAINER" cat /etc/rancher/k3s/k3s.yaml | \
+  sed -E "s#server: https://127.0.0.1:6443#server: https://127.0.0.1:${HOSTPORT}#" > "$TMP_KCFG"
+mv "$TMP_KCFG" "$KCFG"
 ok "kubeconfig written to $KCFG (admin client cert included)"
 
 say "Confirm kubectl can reach AND authenticate to the API"
-kubectl --request-timeout=15s get --raw /readyz >/dev/null 2>&1 || die "API not reachable/authorized at https://127.0.0.1:${HOSTPORT}"
-kubectl get nodes
+kubectl --namespace=default --request-timeout=15s get --raw /readyz >/dev/null 2>&1 || die "API not reachable/authorized at https://127.0.0.1:${HOSTPORT}"
+kubectl --namespace=default get nodes
 ok "authenticated to the k3s cluster"
 
 say "Deploy nginx (Deployment + ClusterIP Service)"
-kubectl apply -f "$HERE/k8s/nginx.yaml"
-kubectl rollout status deployment/hello-nginx --timeout=120s
+kubectl --namespace=default apply -f "$HERE/k8s/nginx.yaml"
+kubectl --namespace=default rollout status deployment/hello-nginx --timeout=120s
 ok "deployment rolled out"
 
 say "Verify pods and Service"
-kubectl get pods,svc -l app=hello-nginx
+kubectl --namespace=default get pods,svc -l app=hello-nginx
 
 say "Reach the app from inside the cluster"
-kubectl run curltest --image=curlimages/curl:8.10.1 --restart=Never --rm -i --quiet -- \
+kubectl --namespace=default run "curltest-$RANDOM" --image=curlimages/curl:8.10.1 --restart=Never --rm -i --quiet -- \
   curl -fsS --max-time 10 http://hello-nginx.default.svc.cluster.local \
-  | grep -qi "welcome to nginx" \
-  && ok "got the nginx welcome page through the Service"
+  | grep -i "welcome to nginx" >/dev/null
+ok "got the nginx welcome page through the Service"
 
 printf '\n\033[1;32mBonus passed — a workload is serving traffic on the Floci-backed k3s node.\033[0m\n'
 echo "kubeconfig left at: $KCFG   (export KUBECONFIG=$KCFG to keep using kubectl)"

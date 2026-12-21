@@ -1,6 +1,6 @@
 # S3 Photo Gallery
 
-> A 60-line Node.js script that uploads a folder of images to local S3 and generates a static HTML gallery from them.
+> A small Node.js script that uploads a folder of images to local S3 and generates a static HTML gallery from them.
 
 ## What it shows
 
@@ -27,19 +27,23 @@ docker run -d --name floci -p 4566:4566 \
 Install deps and run:
 
 ```bash
-npm install
+npm ci
 node gallery.js ./photos
 ```
 
-Open `gallery.html` in your browser. The images load directly from local S3 via presigned URLs.
+Supply an existing folder of JPG, PNG, GIF or WebP images (for example, `./photos`).
+
+Open `gallery.html` in your browser. The images load directly from local S3 via presigned URLs. Set `AWS_ENDPOINT_URL`
+to use a different Floci address; it defaults to `http://localhost:4566`.
+Run `npm test` for the pagination and HTML regression check (no Floci needed).
 
 ## How it works
 
 The script does three things:
 
 1. **Creates a bucket** called `photo-gallery` (no-op if it already exists).
-2. **Uploads every file** in the directory you pass as an argument.
-3. **Generates `gallery.html`** with `<img>` tags pointing at presigned URLs that expire in an hour.
+2. **Uploads image files** in the directory you pass as an argument.
+3. **Lists all pages of image objects** in the bucket, including images from previous runs, then **generates `gallery.html`** with `<img>` tags pointing at presigned URLs that expire in an hour.
 
 The interesting bit is the endpoint override:
 

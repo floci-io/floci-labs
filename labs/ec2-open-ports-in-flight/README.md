@@ -6,7 +6,7 @@
 
 - Floci's EC2 is not a mock: `RunInstances` launches a real Docker container with UserData and IMDS
 - `authorize-security-group-ingress` on a **running** instance makes the port reachable from your host, live
-- How it works under the hood: one tiny `alpine/socat` sidecar container per opened port (`floci-ec2-fwd-<instanceId>-<port>`), so the instance container is never touched
+- How it works under the hood: one tiny `alpine/socat` sidecar container per opened port (`floci-aws-ec2-fwd-<instanceId>-<port>`), so the instance container is never touched
 - The guardrails: port 22 is never re-forwarded, only CIDR-sourced rules are published, allow-all ranges are refused
 
 Background reading: [Opening EC2 ports in-flight with socat](https://floci.io/blog/opening-ec2-ports-in-flight-with-socat/).
@@ -39,13 +39,16 @@ The demo script:
 
 1. Creates a security group with **no** ingress rules
 2. Launches `ami-alpine` (→ `alpine:latest`) with UserData that installs `busybox-extras` and starts busybox `httpd` on port 8080. Alpine's stock busybox has no `httpd` applet, so UserData has to `apk add busybox-extras` first, which means the instance needs outbound network
-3. Shows that nothing is reachable: `docker ps` has no `floci-ec2-fwd-*` containers
-4. Calls `authorize-security-group-ingress` for 8080. Floci reconciles the security group against live forwards and starts a `floci-ec2-fwd-<instanceId>-8080` sidecar publishing a host port from the 30000-30999 range
-5. `curl`s the app through the forwarded host port
+3. Shows that nothing is reachable: `docker ps` has no `floci-aws-ec2-fwd-*` containers
+4. Calls `authorize-security-group-ingress` for 8080. Floci reconciles the security group against live forwards and starts a `floci-aws-ec2-fwd-<instanceId>-8080` sidecar publishing a host port from the 30000-30999 range
+5. Waits for UserData to finish and `curl`s the app through the forwarded host port
 6. Revokes the rule. The sidecar is removed and the host port released
 7. Tries an allow-all `0-65535` rule to show the guardrail: no sidecar storm, wide spans are skipped (per-instance cap is 20 by default)
 
 The interesting part is what *doesn't* happen: the instance container is never recreated or restarted. Docker only publishes ports at container creation, so Floci moves the mutable part (the forwards) out of the immutable part (the instance).
+
+The script also accepts the older `floci-ec2-fwd-*` container names and cleans up
+its instance and security group when it exits, including after a failed step.
 
 ## Try changing...
 
